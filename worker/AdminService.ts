@@ -99,7 +99,7 @@ const jobDefinitions: Record<StartableAdminJobKind, { title: string; detail: str
   },
   archive_reencode: {
     title: "Re-encode cold archive",
-    detail: "Verifies and converts legacy cold chunks to the compact positional codec.",
+    detail: "Verifies and converts older cold chunks to the current columnar codec.",
     unit: "chunks",
   },
   archive_drain: {

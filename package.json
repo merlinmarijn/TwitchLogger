@@ -10,6 +10,7 @@
     "build": "tsc -b && vite build",
     "archive:verify": "tsx scripts/verify-raw-archives.ts",
     "archive:verify-cold": "tsx scripts/verify-cold-archives.ts",
+    "archive:reencode-cold": "tsx scripts/reencode-cold-archive.ts",
     "archive:enable-cold": "tsx scripts/enable-cold-archive.ts",
     "start:worker": "tsx worker/index.ts",
     "db:migrate": "tsx scripts/migrate-postgres.ts",

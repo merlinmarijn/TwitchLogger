@@ -12,6 +12,7 @@ interface ChunkRow {
   compressed_bytes: string;
   sha256: string;
   payload: Buffer;
+  codec: string;
   compact_indexed: boolean;
 }
 
@@ -22,7 +23,7 @@ const database = new PostgresDatabase(databaseUrl);
 try {
   const chunks = await database.query<ChunkRow>(`
     SELECT id, message_count, uncompressed_bytes, compressed_bytes, sha256,
-           payload, compact_indexed
+           payload, codec, compact_indexed
     FROM chat_message_cold_chunks
     ORDER BY period_start, first_timestamp, id
   `);
@@ -37,6 +38,7 @@ try {
       throw new Error(`Cold chunk ${chunk.id} compressed size does not match its manifest`);
     }
     const records = await verifyColdMessageChunk(chunk.payload, {
+      codec: chunk.codec,
       sha256: chunk.sha256,
       messageCount: Number(chunk.message_count),
       uncompressedBytes: Number(chunk.uncompressed_bytes),

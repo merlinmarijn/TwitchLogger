@@ -170,6 +170,11 @@ export class PostgresStore implements ChatRepository {
     let insertedMessageId: string | undefined;
     const now = Date.now();
     const timestamp = message.messageTimestamp.getTime();
+    // Checked before taking a client: reading a chunk needs its own connection.
+    if (await this.coldArchive.hasArchivedMessage(message.messageId, timestamp)) {
+      this.logger.debug({ messageId: message.messageId }, "Ignored archived duplicate chat message");
+      return;
+    }
     const client = await this.database.pool.connect();
     try {
       await client.query("BEGIN");
@@ -177,9 +182,6 @@ export class PostgresStore implements ChatRepository {
         SELECT 1
         FROM chat_message_cold_catalog
         WHERE external_message_id = $1::uuid
-        UNION ALL
-        SELECT 1
-        FROM find_cold_message_chunk($1::uuid)
         LIMIT 1
       `, [message.messageId]);
       if (archived.rowCount) {

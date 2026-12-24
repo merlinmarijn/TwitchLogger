@@ -11,7 +11,12 @@ import {
   IMAGE_INDEX_VERSION,
   mergeIndexedImageUrls,
 } from "../shared/imageUrls";
-import { ARCHIVE_BROTLI_QUALITY } from "./ArchiveCompression";
+import {
+  encodeColdChunkV5,
+  openColdChunkV5,
+  readerFromRecords,
+  type ColdChunkReader,
+} from "./ColdMessageCodecV5";
 import type { PostgresDatabase } from "./database";
 import type { Logger } from "./logger";
 import {
@@ -33,7 +38,16 @@ const MAX_ARCHIVE_CHUNKS_PER_RUN = 10;
 const MAX_LEGACY_MIGRATIONS_PER_RUN = 10;
 const MAX_COLD_SCAN = 1_000;
 const ARCHIVE_INTERVAL_MS = 60 * 60 * 1_000;
-const CODEC = "brotli-positional-v3";
+const CODEC = "brotli-columnar-v5";
+/** Still fully readable; converted only by the explicit re-encode job. */
+const PREVIOUS_CODEC = "brotli-positional-v3";
+// Background-only cost: quality 11 takes ~0.1 s per chunk and reads no slower.
+const BROTLI_QUALITY = 11;
+// Twitch redelivers a message with nearly the same timestamp, so an archived
+// copy can only live in a chunk that covers this window around it.
+const DUPLICATE_WINDOW_MS = 60 * 60 * 1_000;
+/** Approximate heap cost of a decoded chunk relative to its uncompressed bytes. */
+const DECODED_SIZE_FACTOR = 3;
 const DEFAULT_CACHE_CHUNKS = 32;
 const DEFAULT_CACHE_BYTES = 64 * 1024 * 1024;
 // Session lock shared by the hourly worker run and the admin drain job.
@@ -93,9 +107,10 @@ interface ColdChunkRow {
   sha256: string;
   payload: Buffer;
   compact_indexed?: boolean;
+  image_projection_indexed?: boolean;
   active_message_count?: string | null;
   image_message_count?: string | null;
-  codec?: string;
+  codec: string;
 }
 
 interface CatalogRow {
@@ -113,6 +128,11 @@ interface CompactChunkMeta {
 interface ColdCandidatePage {
   rows: ArchivedMessageRow[];
   hasMore: boolean;
+}
+
+interface CandidateStream {
+  chunk: ColdChunkReader;
+  index: number;
 }
 
 interface ColdImageRow {
@@ -157,7 +177,7 @@ export class ColdMessageArchiveService {
   private timer?: ReturnType<typeof setInterval>;
   private activeRun?: Promise<ColdArchiveRunResult>;
   private stopped = false;
-  private readonly decodedChunks = new Map<string, ArchivedMessageRow[]>();
+  private readonly decodedChunks = new Map<string, ColdChunkReader>();
   private readonly decodedChunkBytes = new Map<string, number>();
   private cachedBytes = 0;
   private readonly cacheMetrics = { hits: 0, misses: 0, evictions: 0 };
@@ -238,21 +258,27 @@ export class ColdMessageArchiveService {
     const candidateLimit = MAX_COLD_SCAN + 1;
     const [legacy, compact, images] = await Promise.all([
       this.legacyCandidates(args, candidateLimit),
-      this.compactCandidates(args, candidateLimit),
+      this.compactCandidates(args),
       args.imagesOnly
         ? this.imageCandidates(args, candidateLimit)
         : Promise.resolve({ rows: [], hasMore: false }),
     ]);
-    const candidates = mergeCandidateRows(
-      mergeCandidateRows(legacy.rows, compact.rows, candidateLimit),
-      images.rows,
-      candidateLimit,
-    );
+    const materialized = mergeCandidateRows(legacy.rows, images.rows, candidateLimit);
     const rows: ArchivedMessageRow[] = [];
     let consumed: ColdArchiveCursor | undefined;
     let scanned = 0;
-    for (const candidate of candidates) {
-      if (scanned >= MAX_COLD_SCAN || rows.length >= args.limit + 1) break;
+    let exhausted = false;
+    // Only build as many rows as the page needs; chunks hold up to 2,000.
+    while (scanned < MAX_COLD_SCAN && rows.length < args.limit + 1) {
+      const other = materialized[0];
+      const next = await compact.peek();
+      let candidate: ArchivedMessageRow;
+      if (next && (!other || isNewer(next, other))) candidate = compact.take();
+      else if (other) candidate = materialized.shift()!;
+      else {
+        exhausted = true;
+        break;
+      }
       consumed = { timestamp: candidate.timestamp, id: candidate.id };
       scanned += 1;
       if (args.matches(candidate)) rows.push(candidate);
@@ -263,11 +289,37 @@ export class ColdMessageArchiveService {
       consumed,
       hasMore:
         rows.length > args.limit ||
-        candidates.length > scanned ||
+        (!exhausted && (materialized.length > 0 || compact.mayHaveMore())) ||
         legacy.hasMore ||
-        compact.hasMore ||
         images.hasMore,
     };
+  }
+
+  /** Whether a redelivered Twitch message already lives in the cold archive. */
+  async hasArchivedMessage(externalMessageId: string, timestamp: number) {
+    const chunkId = await this.findArchivedChunk([externalMessageId], timestamp, timestamp);
+    return chunkId !== undefined;
+  }
+
+  private async findArchivedChunk(
+    externalMessageIds: string[],
+    firstTimestamp: number,
+    lastTimestamp: number,
+    ignoredChunkId?: string,
+  ) {
+    const chunks = await this.database.query<{ id: string }>(`
+      SELECT id FROM chat_message_cold_chunks
+      WHERE compact_indexed = true AND first_timestamp <= $2 AND last_timestamp >= $1
+    `, [firstTimestamp - DUPLICATE_WINDOW_MS, lastTimestamp + DUPLICATE_WINDOW_MS]);
+    const wanted = new Set(externalMessageIds.map((id) => id.toLowerCase()));
+    for (const { id } of chunks.rows) {
+      if (id === ignoredChunkId) continue;
+      const chunk = await this.loadChunk(id);
+      for (let index = 0; index < chunk.length; index += 1) {
+        if (wanted.has(chunk.externalId(index).toLowerCase())) return id;
+      }
+    }
+    return undefined;
   }
 
   async countReencodeCandidates() {
@@ -284,7 +336,7 @@ export class ColdMessageArchiveService {
   } = {}) {
     let processed = 0;
     while (!await options.isCancelled?.()) {
-      const migrated = await this.migrateLegacyChunks(1);
+      const migrated = await this.migrateLegacyChunks(1, true);
       if (migrated === 0) break;
       processed += migrated;
       await options.onProgress?.(processed);
@@ -363,7 +415,7 @@ export class ColdMessageArchiveService {
       [...new Set(visible.map((candidate) => candidate.chunk_id))],
     );
     const rows = visible.map((candidate) => {
-      const record = chunks.get(candidate.chunk_id)?.find(
+      const record = chunks.get(candidate.chunk_id)?.rows().find(
         (message) => message.id === candidate.id,
       );
       if (!record || record.timestamp !== Number(candidate.timestamp)) {
@@ -381,8 +433,7 @@ export class ColdMessageArchiveService {
       cursor?: ColdArchiveCursor;
       imagesOnly: boolean;
     },
-    limit: number,
-  ): Promise<ColdCandidatePage> {
+  ) {
     const values: unknown[] = [];
     const conditions = ["chunk.compact_indexed = true", "chunk.active_message_count > 0"];
     if (args.channelId) {
@@ -407,32 +458,41 @@ export class ColdMessageArchiveService {
       WHERE ${conditions.join(" AND ")}
       ORDER BY chunk.last_timestamp DESC, chunk.id DESC
     `, values);
-    const streams: Array<{ rows: ArchivedMessageRow[]; index: number }> = [];
-    const output: ArchivedMessageRow[] = [];
+    // Every chunk that spans the cursor is certain to be needed.
+    const spanning = args.cursor
+      ? metadata.rows.filter((meta) => Number(meta.last_timestamp) >= args.cursor!.timestamp)
+      : [];
+    const preloaded = await this.loadChunks(spanning.map((meta) => meta.id));
+    const streams: CandidateStream[] = [];
     let metadataIndex = 0;
-
-    while (output.length < limit) {
-      let best = bestStream(streams);
+    let best: ReturnType<typeof bestStream>;
+    const peek = async () => {
+      best = bestStream(streams);
       while (
         metadataIndex < metadata.rows.length &&
-        (!best || Number(metadata.rows[metadataIndex].last_timestamp) >= best.row.timestamp)
+        (!best || Number(metadata.rows[metadataIndex].last_timestamp) >= best.timestamp)
       ) {
-        const meta = metadata.rows[metadataIndex++];
-        const records = (await this.loadChunks([meta.id])).get(meta.id) ?? [];
-        const eligible = records.filter((record) => isCompactCandidate(record, args));
-        if (eligible.length > 0) streams.push({ rows: eligible, index: eligible.length - 1 });
+        const { id } = metadata.rows[metadataIndex++];
+        const chunk = preloaded.get(id) ?? await this.loadChunk(id);
+        preloaded.delete(id);
+        const stream = { chunk, index: chunk.length };
+        advanceStream(stream, args);
+        if (stream.index >= 0) streams.push(stream);
         best = bestStream(streams);
       }
-      if (!best) break;
-      output.push(best.row);
-      best.stream.index -= 1;
-    }
+      return best;
+    };
     return {
-      rows: output.slice(0, limit - 1),
-      hasMore:
-        output.length === limit ||
-        metadataIndex < metadata.rows.length ||
-        streams.some((stream) => stream.index >= 0),
+      peek,
+      /** Consumes the candidate returned by the last peek. */
+      take: () => {
+        const { stream } = best!;
+        const row = stream.chunk.row(stream.index);
+        advanceStream(stream, args);
+        return row;
+      },
+      mayHaveMore: () =>
+        metadataIndex < metadata.rows.length || streams.some((stream) => stream.index >= 0),
     };
   }
 
@@ -508,7 +568,7 @@ export class ColdMessageArchiveService {
   }
 
   private async performLockedRun(): Promise<ColdArchiveRunResult> {
-    const chunksMigrated = await this.migrateLegacyChunks(MAX_LEGACY_MIGRATIONS_PER_RUN);
+    const chunksMigrated = await this.migrateLegacyChunks(MAX_LEGACY_MIGRATIONS_PER_RUN, false);
     const enabled = await this.isEnabled();
     if (!enabled) {
       return { enabled, chunksCreated: 0, chunksMigrated, messagesArchived: 0 };
@@ -534,13 +594,18 @@ export class ColdMessageArchiveService {
     return result;
   }
 
-  private async migrateLegacyChunks(limit: number) {
+  /**
+   * The scheduled run leaves readable v3 chunks alone: it executes before
+   * ingestion starts, so it must stay short and must not fail on them.
+   */
+  private async migrateLegacyChunks(limit: number, includePreviousCodec: boolean) {
     const legacy = await this.database.query<{ id: string }>(`
       SELECT id FROM chat_message_cold_chunks
-      WHERE compact_indexed = false OR codec <> $2 OR image_projection_indexed = false
+      WHERE compact_indexed = false OR image_projection_indexed = false
+         OR codec <> ALL($2::text[])
       ORDER BY period_start, first_timestamp, id
       LIMIT $1
-    `, [limit, CODEC]);
+    `, [limit, includePreviousCodec ? [CODEC] : [CODEC, PREVIOUS_CODEC]]);
     let migrated = 0;
     for (const row of legacy.rows) {
       const client = await this.database.pool.connect();
@@ -548,7 +613,7 @@ export class ColdMessageArchiveService {
         await client.query("BEGIN");
         const chunkResult = await client.query<ColdChunkRow>(`
           SELECT id, message_count, uncompressed_bytes, compressed_bytes,
-                 sha256, payload, compact_indexed, codec
+                 sha256, payload, compact_indexed, image_projection_indexed, codec
           FROM chat_message_cold_chunks
           WHERE id = $1 FOR UPDATE
         `, [row.id]);
@@ -557,7 +622,7 @@ export class ColdMessageArchiveService {
           await client.query("COMMIT");
           continue;
         }
-        const records = await verifyStoredChunk(chunk);
+        const records = (await openStoredChunk(chunk)).rows();
         const catalog = chunk.compact_indexed ? undefined : await client.query<{
           id: string;
           external_message_id: string;
@@ -576,23 +641,24 @@ export class ColdMessageArchiveService {
         if (catalog) verifyLegacyCatalog(row.id, records, catalog.rows);
         if (chunk.codec !== CODEC) {
           const encoded = await encodeColdMessageChunk(records);
-          const verified = await verifyColdMessageChunk(encoded.payload, {
-            sha256: encoded.sha256,
-            messageCount: records.length,
-            uncompressedBytes: encoded.uncompressedBytes,
-          });
-          if (JSON.stringify(verified) !== JSON.stringify(records)) {
-            throw new Error(`Cold chunk ${row.id} changed while re-encoding`);
-          }
-          await client.query(`
+          const stored = await client.query<ColdChunkRow>(`
             UPDATE chat_message_cold_chunks
             SET codec=$2, uncompressed_bytes=$3, compressed_bytes=$4,
                 sha256=$5, payload=$6
             WHERE id=$1
+            RETURNING id, message_count, uncompressed_bytes, compressed_bytes,
+                      sha256, payload, codec
           `, [row.id, CODEC, encoded.uncompressedBytes, encoded.compressedBytes,
             encoded.sha256, encoded.payload]);
+          // Compare what PostgreSQL stored, before the old payload is given up.
+          const converted = (await openStoredChunk(stored.rows[0])).rows();
+          if (JSON.stringify(converted) !== JSON.stringify(records)) {
+            throw new Error(`Cold chunk ${row.id} changed while re-encoding`);
+          }
         }
-        await this.writeCompactIndexes(client, row.id, records);
+        if (!chunk.compact_indexed || !chunk.image_projection_indexed) {
+          await this.writeCompactIndexes(client, row.id, records, !chunk.compact_indexed);
+        }
         if (catalog) {
           const deleted = await client.query(
             "DELETE FROM chat_message_cold_catalog WHERE chunk_id = $1",
@@ -819,7 +885,7 @@ export class ColdMessageArchiveService {
     if (issueLimit <= 0) return { checked: 0, issues: [] };
     const chunks = await this.database.query<ColdChunkRow>(`
       SELECT id, message_count, uncompressed_bytes, compressed_bytes, sha256,
-             payload, compact_indexed, active_message_count, image_message_count
+             payload, codec, compact_indexed, active_message_count, image_message_count
       FROM chat_message_cold_chunks
       ORDER BY period_start, first_timestamp, id
     `);
@@ -828,7 +894,7 @@ export class ColdMessageArchiveService {
     for (const chunk of chunks.rows) {
       let records: ArchivedMessageRow[];
       try {
-        records = await verifyStoredChunk(chunk);
+        records = (await openStoredChunk(chunk)).rows();
       } catch (error) {
         issues.push({
           id: chunk.id,
@@ -962,11 +1028,6 @@ export class ColdMessageArchiveService {
     }
     const records = source.rows.map(toArchivedMessage);
     const encoded = await encodeColdMessageChunk(records);
-    await verifyColdMessageChunk(encoded.payload, {
-      sha256: encoded.sha256,
-      messageCount: records.length,
-      uncompressedBytes: encoded.uncompressedBytes,
-    });
 
     const client = await this.database.pool.connect();
     try {
@@ -996,7 +1057,7 @@ export class ColdMessageArchiveService {
         encoded.payload,
         Date.now(),
       ]);
-      await this.writeCompactIndexes(client, chunkId, records);
+      await this.writeCompactIndexes(client, chunkId, records, true);
       const deleted = await client.query(`
         DELETE FROM chat_messages WHERE id = ANY($1::text[])
       `, [records.map((record) => record.id)]);
@@ -1006,7 +1067,6 @@ export class ColdMessageArchiveService {
         );
       }
       await client.query("COMMIT");
-      this.cacheChunk(chunkId, records);
       return records.length;
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);
@@ -1020,15 +1080,16 @@ export class ColdMessageArchiveService {
     client: PoolClient,
     chunkId: string,
     records: ArchivedMessageRow[],
+    isNewlyArchived: boolean,
   ) {
     const externalMessageIds = records.map((record) => record.external_message_id);
     await client.query("SELECT pg_advisory_xact_lock($1)", [1_987_042_020]);
-    const duplicate = await client.query<{ chunk_id: string }>(`
-      SELECT chunk_id FROM find_cold_message_chunks($2::uuid[])
-      WHERE chunk_id <> $1
-      LIMIT 1
-    `, [chunkId, externalMessageIds]);
-    if (duplicate.rowCount) {
+    if (isNewlyArchived && await this.findArchivedChunk(
+      externalMessageIds,
+      records[0].timestamp,
+      records.at(-1)!.timestamp,
+      chunkId,
+    )) {
       throw new Error("A compact cold chunk contains an already archived Twitch message");
     }
     await client.query(
@@ -1209,7 +1270,7 @@ export class ColdMessageArchiveService {
   }
 
   private async activeRecordsForChunk(chunk: { id: string; compact_indexed: boolean }) {
-    const records = (await this.loadChunks([chunk.id])).get(chunk.id) ?? [];
+    const records = (await this.loadChunk(chunk.id)).rows();
     if (chunk.compact_indexed) {
       return records.filter((record) => record.deleted_at === null);
     }
@@ -1221,8 +1282,12 @@ export class ColdMessageArchiveService {
     return records.filter((record) => activeIds.has(record.id));
   }
 
+  private async loadChunk(chunkId: string) {
+    return (await this.loadChunks([chunkId])).get(chunkId)!;
+  }
+
   private async loadChunks(chunkIds: string[]) {
-    const loaded = new Map<string, ArchivedMessageRow[]>();
+    const loaded = new Map<string, ColdChunkReader>();
     const missing = chunkIds.filter((id) => {
       const cached = this.decodedChunks.get(id);
       if (cached) {
@@ -1237,18 +1302,18 @@ export class ColdMessageArchiveService {
     });
     if (missing.length > 0) {
       const result = await this.database.query<ColdChunkRow>(`
-        SELECT id, message_count, uncompressed_bytes, compressed_bytes, sha256, payload
+        SELECT id, message_count, uncompressed_bytes, compressed_bytes, sha256, payload, codec
         FROM chat_message_cold_chunks
         WHERE id = ANY($1::uuid[])
       `, [missing]);
       if (result.rows.length !== missing.length) {
         throw new Error("One or more cold archive chunks are missing");
       }
-      for (const chunk of result.rows) {
-        const records = await verifyStoredChunk(chunk);
-        this.cacheChunk(chunk.id, records);
-        loaded.set(chunk.id, records);
-      }
+      await Promise.all(result.rows.map(async (row) => {
+        const chunk = await openStoredChunk(row);
+        this.cacheChunk(row.id, chunk, Number(row.uncompressed_bytes) * DECODED_SIZE_FACTOR);
+        loaded.set(row.id, chunk);
+      }));
     }
     return loaded;
   }
@@ -1281,10 +1346,12 @@ export class ColdMessageArchiveService {
       `);
       for (const chunk of compact.rows) {
         if (unresolved.size === 0) break;
-        const records = (await this.loadChunks([chunk.id])).get(chunk.id) ?? [];
-        const matches = new Set(
-          records.filter((record) => unresolved.has(record.id)).map((record) => record.id),
-        );
+        const records = await this.loadChunk(chunk.id);
+        const matches = new Set<string>();
+        for (let index = 0; index < records.length; index += 1) {
+          const id = records.id(index);
+          if (unresolved.has(id)) matches.add(id);
+        }
         if (matches.size === 0) continue;
         idsByChunk.set(chunk.id, matches);
         for (const id of matches) unresolved.delete(id);
@@ -1308,24 +1375,19 @@ export class ColdMessageArchiveService {
       await client.query("BEGIN");
       const result = await client.query<ColdChunkRow>(`
         SELECT id, message_count, uncompressed_bytes, compressed_bytes,
-               sha256, payload, compact_indexed
+               sha256, payload, codec, compact_indexed
         FROM chat_message_cold_chunks
         WHERE id = $1 FOR UPDATE
       `, [chunkId]);
       const chunk = result.rows[0];
       if (!chunk) throw new Error(`Cold archive chunk ${chunkId} is missing`);
-      const records = await verifyStoredChunk(chunk);
+      const records = (await openStoredChunk(chunk)).rows();
       let changed = 0;
       for (const record of records) {
         if (ids.has(record.id) && mutate(record)) changed += 1;
       }
       if (changed > 0) {
         const encoded = await encodeColdMessageChunk(records);
-        await verifyColdMessageChunk(encoded.payload, {
-          sha256: encoded.sha256,
-          messageCount: records.length,
-          uncompressedBytes: encoded.uncompressedBytes,
-        });
         await client.query(`
           UPDATE chat_message_cold_chunks
           SET codec=$2, uncompressed_bytes=$3, compressed_bytes=$4, sha256=$5, payload=$6
@@ -1339,7 +1401,7 @@ export class ColdMessageArchiveService {
           encoded.payload,
         ]);
         if (chunk.compact_indexed) {
-          await this.writeCompactIndexes(client, chunkId, records);
+          await this.writeCompactIndexes(client, chunkId, records, false);
         } else {
           for (const record of records.filter((candidate) => ids.has(candidate.id))) {
             await client.query(`
@@ -1351,7 +1413,7 @@ export class ColdMessageArchiveService {
         }
       }
       await client.query("COMMIT");
-      if (changed > 0) this.cacheChunk(chunkId, records);
+      if (changed > 0) this.forgetChunk(chunkId);
       return changed;
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);
@@ -1361,49 +1423,49 @@ export class ColdMessageArchiveService {
     }
   }
 
-  private cacheChunk(chunkId: string, records: ArchivedMessageRow[]) {
-    const previousBytes = this.decodedChunkBytes.get(chunkId) ?? 0;
+  private forgetChunk(chunkId: string) {
+    this.cachedBytes -= this.decodedChunkBytes.get(chunkId) ?? 0;
     this.decodedChunks.delete(chunkId);
     this.decodedChunkBytes.delete(chunkId);
-    this.cachedBytes -= previousBytes;
-    const bytes = Buffer.byteLength(JSON.stringify(records), "utf8");
-    this.decodedChunks.set(chunkId, records);
+  }
+
+  private cacheChunk(chunkId: string, chunk: ColdChunkReader, bytes: number) {
+    this.forgetChunk(chunkId);
+    this.decodedChunks.set(chunkId, chunk);
     this.decodedChunkBytes.set(chunkId, bytes);
     this.cachedBytes += bytes;
     while (
       this.decodedChunks.size > this.maxCacheChunks ||
       (this.cachedBytes > this.maxCacheBytes && this.decodedChunks.size > 1)
     ) {
-      const oldest = this.decodedChunks.keys().next().value!;
-      this.decodedChunks.delete(oldest);
-      this.cachedBytes -= this.decodedChunkBytes.get(oldest) ?? 0;
-      this.decodedChunkBytes.delete(oldest);
+      this.forgetChunk(this.decodedChunks.keys().next().value!);
       this.cacheMetrics.evictions += 1;
     }
   }
 }
 
-function isCompactCandidate(
-  record: ArchivedMessageRow,
+/** Moves to the next older visible row, or to -1 when none is left. */
+function advanceStream(
+  stream: CandidateStream,
   args: {
     afterTimestamp?: number;
     cursor?: ColdArchiveCursor;
     imagesOnly: boolean;
   },
 ) {
-  if (record.deleted_at !== null) return false;
-  if (args.afterTimestamp && record.timestamp <= args.afterTimestamp) return false;
-  if (args.imagesOnly && !record.has_images) return false;
-  if (args.cursor && !isOlderThan(record, args.cursor)) return false;
-  return true;
-}
-
-function isOlderThan(
-  record: Pick<ArchivedMessageRow, "timestamp" | "id">,
-  cursor: ColdArchiveCursor,
-) {
-  return record.timestamp < cursor.timestamp ||
-    (record.timestamp === cursor.timestamp && record.id < cursor.id);
+  const { chunk } = stream;
+  for (stream.index -= 1; stream.index >= 0; stream.index -= 1) {
+    const index = stream.index;
+    const timestamp = chunk.timestamp(index);
+    if (args.afterTimestamp && timestamp <= args.afterTimestamp) continue;
+    if (args.cursor && (
+      timestamp > args.cursor.timestamp ||
+      (timestamp === args.cursor.timestamp && chunk.id(index) >= args.cursor.id)
+    )) continue;
+    if (chunk.deletedAt(index) !== null) continue;
+    if (args.imagesOnly && !chunk.hasImages(index)) continue;
+    return;
+  }
 }
 
 function isNewer(
@@ -1414,14 +1476,14 @@ function isNewer(
     (left.timestamp === right.timestamp && left.id > right.id);
 }
 
-function bestStream(streams: Array<{ rows: ArchivedMessageRow[]; index: number }>) {
-  let selected:
-    | { stream: { rows: ArchivedMessageRow[]; index: number }; row: ArchivedMessageRow }
-    | undefined;
+function bestStream(streams: CandidateStream[]) {
+  let selected: { stream: CandidateStream; timestamp: number; id: string } | undefined;
   for (const stream of streams) {
     if (stream.index < 0) continue;
-    const row = stream.rows[stream.index];
-    if (!selected || isNewer(row, selected.row)) selected = { stream, row };
+    const timestamp = stream.chunk.timestamp(stream.index);
+    if (selected && timestamp < selected.timestamp) continue;
+    const id = stream.chunk.id(stream.index);
+    if (!selected || isNewer({ timestamp, id }, selected)) selected = { stream, timestamp, id };
   }
   return selected;
 }
@@ -1529,52 +1591,87 @@ function createProgressReporter(
   };
 }
 
+/** Encodes a chunk and proves that it decodes to exactly the same records. */
 export async function encodeColdMessageChunk(records: ArchivedMessageRow[]) {
-  if (records.length === 0) throw new Error("Cannot encode an empty cold-message chunk");
-  const uncompressed = Buffer.from(JSON.stringify(toV3Chunk(records)), "utf8");
-  const payload = await compress(uncompressed, {
+  const { ids, body } = encodeColdChunkV5(records);
+  const compressed = await compress(body, {
     params: {
-      [zlibConstants.BROTLI_PARAM_QUALITY]: ARCHIVE_BROTLI_QUALITY,
+      [zlibConstants.BROTLI_PARAM_QUALITY]: BROTLI_QUALITY,
       [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+      [zlibConstants.BROTLI_PARAM_SIZE_HINT]: body.length,
     },
   });
-  return {
+  const idBytes = Buffer.alloc(4);
+  idBytes.writeUInt32LE(ids.length);
+  const payload = Buffer.concat([idBytes, ids, compressed]);
+  const encoded = {
+    codec: CODEC,
     payload,
-    sha256: createHash("sha256").update(uncompressed).digest("hex"),
-    uncompressedBytes: uncompressed.length,
+    sha256: createHash("sha256").update(ids).update(body).digest("hex"),
+    uncompressedBytes: ids.length + body.length,
     compressedBytes: payload.length,
   };
+  const decoded = await verifyColdMessageChunk(payload, {
+    codec: CODEC,
+    sha256: encoded.sha256,
+    messageCount: records.length,
+    uncompressedBytes: encoded.uncompressedBytes,
+  });
+  if (stableJson(decoded) !== stableJson(records)) {
+    throw new Error("Cold-message chunk does not decode to its source records");
+  }
+  return encoded;
 }
 
-export async function verifyColdMessageChunk(
+interface ColdChunkManifest {
+  codec: string;
+  sha256: string;
+  messageCount: number;
+  uncompressedBytes: number;
+}
+
+export async function verifyColdMessageChunk(payload: Buffer, expected: ColdChunkManifest) {
+  return (await openColdMessageChunk(payload, expected)).rows();
+}
+
+async function openColdMessageChunk(
   payload: Buffer,
-  expected: { sha256: string; messageCount: number; uncompressedBytes: number },
-) {
-  const uncompressed = await decompress(payload);
-  if (uncompressed.length !== expected.uncompressedBytes) {
+  expected: ColdChunkManifest,
+): Promise<ColdChunkReader> {
+  const isColumnar = expected.codec === CODEC;
+  const idsEnd = isColumnar ? 4 + payload.readUInt32LE(0) : 0;
+  const ids = payload.subarray(isColumnar ? 4 : 0, idsEnd);
+  const body = await decompress(payload.subarray(idsEnd));
+  if (ids.length + body.length !== expected.uncompressedBytes) {
     throw new Error("Cold-message archive byte count does not match its manifest");
   }
-  const sha256 = createHash("sha256").update(uncompressed).digest("hex");
+  const sha256 = createHash("sha256").update(ids).update(body).digest("hex");
   if (sha256 !== expected.sha256) {
     throw new Error("Cold-message archive checksum does not match its manifest");
   }
-  const text = uncompressed.toString("utf8");
-  const records = text.startsWith("[")
-    ? fromV3Chunk(JSON.parse(text) as V3Chunk)
-    : text.length === 0
-      ? []
-      : text.split("\n").map((line) => JSON.parse(line) as ArchivedMessageRow);
-  if (records.length !== expected.messageCount) {
+  const chunk = isColumnar
+    ? openColdChunkV5(ids, body)
+    : readerFromRecords(parseLegacyChunk(body.toString("utf8")));
+  if (chunk.length !== expected.messageCount) {
     throw new Error("Cold-message archive record count does not match its manifest");
   }
-  return records;
+  return chunk;
 }
 
-async function verifyStoredChunk(chunk: ColdChunkRow) {
+/** Decodes positional v3 and newline-delimited v1/v2 chunks. */
+function parseLegacyChunk(text: string) {
+  if (text.startsWith("[")) return fromV3Chunk(JSON.parse(text) as V3Chunk);
+  return text.length === 0
+    ? []
+    : text.split("\n").map((line) => JSON.parse(line) as ArchivedMessageRow);
+}
+
+async function openStoredChunk(chunk: ColdChunkRow) {
   if (chunk.payload.length !== Number(chunk.compressed_bytes)) {
     throw new Error("Stored cold-message archive size does not match its manifest");
   }
-  return verifyColdMessageChunk(chunk.payload, {
+  return openColdMessageChunk(chunk.payload, {
+    codec: chunk.codec,
     sha256: chunk.sha256,
     messageCount: Number(chunk.message_count),
     uncompressedBytes: Number(chunk.uncompressed_bytes),
@@ -1615,83 +1712,6 @@ type V3Chunk = [
   number,
   V3Row[],
 ];
-
-function toV3Chunk(records: ArchivedMessageRow[]): V3Chunk {
-  const first = records[0];
-  const channel: V3Chunk[1] = [
-    first.channel_id,
-    first.platform,
-    first.external_channel_id,
-    first.channel_name,
-  ];
-  const profiles: V3Profile[] = [];
-  const profileIndexes = new Map<string, number>();
-  const badges: ArchivedMessageRow["badges"][] = [];
-  const badgeIndexes = new Map<string, number>();
-  const messageTypes: string[] = [];
-  const messageTypeIndexes = new Map<string, number>();
-  const baseTimestamp = first.timestamp;
-  const indexOf = <T>(values: T[], indexes: Map<string, number>, value: T) => {
-    const key = JSON.stringify(value);
-    const existing = indexes.get(key);
-    if (existing !== undefined) return existing;
-    const index = values.length;
-    values.push(value);
-    indexes.set(key, index);
-    return index;
-  };
-  const rows = records.map((record): V3Row => {
-    if (
-      record.channel_id !== channel[0] || record.platform !== channel[1] ||
-      record.external_channel_id !== channel[2] || record.channel_name !== channel[3]
-    ) throw new Error("Cold-message chunks cannot span channels or channel profiles");
-    const profile: V3Profile = [
-      record.sender_profile_id ?? null,
-      record.sender_id,
-      record.sender_username,
-      record.sender_display_name,
-      record.user_color,
-    ];
-    const roleFlags =
-      (record.is_broadcaster ? 1 : 0) |
-      (record.is_moderator ? 2 : 0) |
-      (record.is_subscriber ? 4 : 0) |
-      (record.is_vip ? 8 : 0);
-    let presence = 0;
-    const extras: Record<string, unknown> = {};
-    for (const [bit, key] of [
-      [1, "event_notification_id"],
-      [2, "gallery_channel_id"],
-      [4, "metadata"],
-      [8, "created_at"],
-    ] as const) {
-      if (Object.hasOwn(record, key)) {
-        presence |= bit;
-        extras[key] = record[key];
-      }
-    }
-    if (Object.hasOwn(record, "native_emotes")) presence |= 16;
-    if (Object.hasOwn(record, "sender_profile_id")) presence |= 32;
-    return [
-      record.id,
-      record.external_message_id,
-      indexOf(profiles, profileIndexes, profile),
-      record.message_text,
-      record.image_urls,
-      record.image_index_version,
-      record.timestamp - baseTimestamp,
-      indexOf(badges, badgeIndexes, record.badges),
-      roleFlags,
-      indexOf(messageTypes, messageTypeIndexes, record.message_type),
-      record.native_emotes ?? null,
-      record.hidden_image_urls.length > 0 ? record.hidden_image_urls : null,
-      record.deleted_at === null ? null : record.deleted_at - baseTimestamp,
-      presence,
-      Object.keys(extras).length > 0 ? extras : null,
-    ];
-  });
-  return [3, channel, profiles, badges, messageTypes, baseTimestamp, rows];
-}
 
 function fromV3Chunk(chunk: V3Chunk): ArchivedMessageRow[] {
   if (!Array.isArray(chunk) || chunk[0] !== 3) {

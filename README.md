@@ -189,19 +189,20 @@ sender-name indexes live on the much smaller profile dimension.
 Canonical messages remain in the indexed hot table for 90 days. After the
 separate cold-archive gate is enabled, older complete UTC days are moved in the
 same transaction into verified Brotli chunks. Cold pagination merges the chunk
-streams by timestamp, exact archived-ID membership is stored once per chunk,
-and sender autocomplete uses aggregated per-chunk statistics. This avoids a
+streams by timestamp, redelivered messages are recognized by reading the
+chunks around their timestamp, and sender autocomplete uses aggregated per-chunk statistics. This avoids a
 second PostgreSQL row and several B-tree entries for every archived message.
 The API transparently reads those chunks when hot results are exhausted, and
 archived moderation rewrites and re-verifies the affected chunk.
 
 Migration `024_optimize_message_storage.sql` adds integer storage keys, native
 UUID external IDs, compact cold metadata, and the sparse cold gallery
-projection. New cold chunks use the positional v3 codec and contain at most
-2,000 records. Existing v1/v2 chunks remain readable while the worker or the
-admin **Re-encode cold archive** operation verifies and converts each chunk in
-its own transaction. A failure rolls back that chunk rather than discarding
-either representation.
+projection. New cold chunks use the columnar v5 codec and contain at most 2,000
+records. Older chunks remain readable until `npm run archive:reencode-cold` or
+the admin **Re-encode cold archive** operation verifies and converts each chunk
+in its own transaction. A failure rolls back that chunk rather than discarding
+either representation. Run `VACUUM FULL chat_message_cold_chunks` afterwards to
+return the replaced payloads' disk space; it locks the table for a few seconds.
 
 The internal hot message ID stays text while legacy CUIDs remain. Check and run
 the guarded conversion only after those rows have naturally aged into cold

@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { ColdMessageArchiveService } from "../worker/ColdMessageArchiveService";
 import { PostgresDatabase } from "../worker/database";
 import { verifyRawArchiveChunk } from "../worker/RawEventArchiveService";
 
@@ -24,6 +25,7 @@ try {
     ORDER BY period_start, first_timestamp, id
   `);
   const seenMessageIds = new Set<string>();
+  const coldMessageIds = await new ColdMessageArchiveService(database).archivedMessageIds();
   let archivedMessages = 0;
   let compressedBytes = 0;
   let uncompressedBytes = 0;
@@ -44,6 +46,9 @@ try {
       }
       seenMessageIds.add(record.externalMessageId);
     }
+    const notCold = records
+      .map((record) => record.externalMessageId)
+      .filter((id) => !coldMessageIds.has(id.toLowerCase()));
     const source = await database.query<{ present: string }>(`
       SELECT count(*)::bigint AS present
       FROM unnest($1::uuid[]) AS source(external_message_id)
@@ -53,11 +58,9 @@ try {
       ) OR EXISTS (
         SELECT 1 FROM chat_message_cold_catalog
         WHERE chat_message_cold_catalog.external_message_id = source.external_message_id
-      ) OR EXISTS (
-        SELECT 1 FROM find_cold_message_chunk(source.external_message_id)
       )
-    `, [records.map((record) => record.externalMessageId)]);
-    if (Number(source.rows[0].present) !== records.length) {
+    `, [notCold]);
+    if (Number(source.rows[0].present) !== notCold.length) {
       throw new Error(`Chunk ${chunk.id} does not have a canonical row for every raw event`);
     }
     archivedMessages += records.length;

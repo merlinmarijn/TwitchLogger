@@ -43,22 +43,7 @@ try {
       messageCount: Number(chunk.message_count),
       uncompressedBytes: Number(chunk.uncompressed_bytes),
     });
-    if (chunk.compact_indexed) {
-      const keys = await database.query<{ external_message_ids: string[] }>(`
-        SELECT external_message_ids FROM chat_message_cold_chunk_keys
-        WHERE chunk_id = $1
-      `, [chunk.id]);
-      const externalIds = keys.rows[0]?.external_message_ids ?? [];
-      const externalIdSet = new Set(externalIds.map((id) => id.toLowerCase()));
-      if (
-        externalIds.length !== records.length ||
-        records.some((record) =>
-          !externalIdSet.has(record.external_message_id.toLowerCase())
-        )
-      ) {
-        throw new Error(`Cold chunk ${chunk.id} compact keys do not match its manifest`);
-      }
-    } else {
+    if (!chunk.compact_indexed) {
       const catalog = await database.query<{
       id: string;
       external_message_id: string;

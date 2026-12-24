@@ -136,7 +136,6 @@ const measuredTables = [
   "chat_raw_event_chunks",
   "chat_message_cold_catalog",
   "chat_message_cold_chunks",
-  "chat_message_cold_chunk_keys",
   "chat_message_cold_sender_stats",
   "chat_message_cold_sender_stats_legacy",
   "chat_message_cold_images",

@@ -131,7 +131,7 @@ This is a roughly 660x improvement for about half a megabyte at the observed 0.1
 
 ### 5. Keep the cold UUID-array GIN, but force the intended plan locally
 
-Do not replace `chat_message_cold_chunk_keys` with one UUID row per message. The tested relational alternative occupied 21 MB versus 15 MB for the current array-plus-GIN design.
+Superseded by migration 026, which removed the table: duplicate checks now read the chunks around a message's timestamp. Original finding: do not replace `chat_message_cold_chunk_keys` with one UUID row per message. The tested relational alternative occupied 21 MB versus 15 MB for the current array-plus-GIN design.
 
 PostgreSQL currently underprices sequential scans because it ignores the cost of detoasting the large arrays. With 116 chunk rows it chose a 2.1–2.6 ms sequential scan even though the GIN path ran in 0.03 ms.
 

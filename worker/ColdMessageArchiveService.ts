@@ -301,6 +301,21 @@ export class ColdMessageArchiveService {
     return chunkId !== undefined;
   }
 
+  /** Every archived Twitch message ID, for whole-archive verification. */
+  async archivedMessageIds() {
+    const ids = new Set<string>();
+    const chunks = await this.database.query<{ id: string }>(
+      "SELECT id FROM chat_message_cold_chunks WHERE compact_indexed = true",
+    );
+    for (const { id } of chunks.rows) {
+      const chunk = await this.loadChunk(id);
+      for (let index = 0; index < chunk.length; index += 1) {
+        ids.add(chunk.externalId(index).toLowerCase());
+      }
+    }
+    return ids;
+  }
+
   private async findArchivedChunk(
     externalMessageIds: string[],
     firstTimestamp: number,
@@ -1082,25 +1097,15 @@ export class ColdMessageArchiveService {
     records: ArchivedMessageRow[],
     isNewlyArchived: boolean,
   ) {
-    const externalMessageIds = records.map((record) => record.external_message_id);
     await client.query("SELECT pg_advisory_xact_lock($1)", [1_987_042_020]);
     if (isNewlyArchived && await this.findArchivedChunk(
-      externalMessageIds,
+      records.map((record) => record.external_message_id),
       records[0].timestamp,
       records.at(-1)!.timestamp,
       chunkId,
     )) {
       throw new Error("A compact cold chunk contains an already archived Twitch message");
     }
-    await client.query(
-      "DELETE FROM chat_message_cold_chunk_keys WHERE chunk_id = $1",
-      [chunkId],
-    );
-    await client.query(`
-      INSERT INTO chat_message_cold_chunk_keys (chunk_id, external_message_ids)
-      VALUES ($1, $2::uuid[])
-    `, [chunkId, externalMessageIds]);
-
     const stats = buildSenderStats(records);
     await client.query(
       "DELETE FROM chat_message_cold_sender_stats_legacy WHERE chunk_id = $1",
@@ -1172,26 +1177,17 @@ export class ColdMessageArchiveService {
       WHERE id = $1
     `, [chunkId, activeMessageCount, imageMessageCount]);
     if (updated.rowCount !== 1) throw new Error(`Cold chunk ${chunkId} disappeared`);
-    const verified = await client.query<{
-      external_count: string;
-      sender_count: string;
-    }>(`
-      SELECT
-        cardinality(keys.external_message_ids)::bigint AS external_count,
-        COALESCE(sum(stats.message_count), 0)::bigint AS sender_count
-      FROM chat_message_cold_chunk_keys AS keys
-      LEFT JOIN (
-        SELECT chunk_id, message_count FROM chat_message_cold_sender_stats_legacy
+    const verified = await client.query<{ sender_count: string }>(`
+      SELECT COALESCE(sum(message_count), 0)::bigint AS sender_count
+      FROM (
+        SELECT message_count FROM chat_message_cold_sender_stats_legacy
+        WHERE chunk_id = $1
         UNION ALL
-        SELECT chunk_id, message_count FROM chat_message_cold_sender_stats
-      ) AS stats ON stats.chunk_id = keys.chunk_id
-      WHERE keys.chunk_id = $1
-      GROUP BY keys.external_message_ids
+        SELECT message_count FROM chat_message_cold_sender_stats
+        WHERE chunk_id = $1
+      ) AS stats
     `, [chunkId]);
-    if (
-      Number(verified.rows[0]?.external_count ?? -1) !== records.length ||
-      Number(verified.rows[0]?.sender_count ?? -1) !== activeMessageCount
-    ) {
+    if (Number(verified.rows[0]?.sender_count ?? -1) !== activeMessageCount) {
       throw new Error(`Compact cold indexes for ${chunkId} failed verification`);
     }
   }
@@ -1200,21 +1196,6 @@ export class ColdMessageArchiveService {
     chunk: ColdChunkRow,
     records: ArchivedMessageRow[],
   ) {
-    const keys = await this.database.query<{ external_message_ids: string[] }>(`
-      SELECT external_message_ids
-      FROM chat_message_cold_chunk_keys
-      WHERE chunk_id = $1
-    `, [chunk.id]);
-    const externalIds = keys.rows[0]?.external_message_ids ?? [];
-    const expectedExternalIds = new Set(
-      records.map((record) => record.external_message_id.toLowerCase()),
-    );
-    if (
-      externalIds.length !== records.length ||
-      externalIds.some((id) => !expectedExternalIds.has(id.toLowerCase()))
-    ) {
-      return "Compact cold external-ID index does not match its archive";
-    }
     const active = records.filter((record) => record.deleted_at === null);
     if (
       Number(chunk.active_message_count) !== active.length ||
